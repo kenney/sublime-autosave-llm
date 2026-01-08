@@ -1,0 +1,14 @@
+{
+    // Base directory for autosaved files (date subfolder added automatically)
+    "autosave_dir": "~/Documents/sublime-autosave",
+
+    // Timeout in seconds for LLM filename generation
+    "llm_timeout": 5,
+
+    // Minimum content length to trigger autosave (avoids saving tiny snippets)
+    "min_content_length": 20,
+
+    // Optional: specify LLM model (e.g., "gpt-4", "claude-3-sonnet")
+    // Leave null to use llm CLI default
+    "llm_model": null
+}
