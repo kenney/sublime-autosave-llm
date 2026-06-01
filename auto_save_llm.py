@@ -16,6 +16,7 @@ import sublime_plugin
 import subprocess
 import os
 import re
+import shutil
 import hashlib
 from datetime import datetime
 from pathlib import Path
@@ -32,14 +33,44 @@ def get_settings():
 
 def get_save_dir():
     """
-    Build the save directory path: {base_dir}/{YYYY-MM-DD}/
-    Creates a new subfolder for each day to organize saves chronologically.
+    Build the save directory path: {base_dir}/{YYYY}/{MM}/
+    Organizes saves by year then month to keep the folder count manageable.
     """
     settings = get_settings()
     base_dir = settings.get("autosave_dir", "~/Documents/sublime-autosave")
     base_dir = os.path.expanduser(base_dir)
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    return os.path.join(base_dir, date_str)
+    now = datetime.now()
+    return os.path.join(base_dir, now.strftime("%Y"), now.strftime("%m"))
+
+
+def resolve_llm_path():
+    """
+    Locate the `llm` CLI in an install-method-agnostic way:
+
+    1. An explicit `llm_path` setting always wins.
+    2. Otherwise look on PATH.
+    3. Otherwise probe the common install locations (uv/pipx, Homebrew on
+       Apple Silicon, Homebrew/manual on Intel).
+    4. Fall back to the bare name and let the OS resolve it.
+
+    GUI-launched Sublime often has a minimal PATH, so the explicit probing in
+    step 3 matters -- `shutil.which` alone can miss a perfectly good install.
+    """
+    configured = get_settings().get("llm_path")
+    if configured:
+        return os.path.expanduser(configured)
+
+    found = shutil.which("llm")
+    if found:
+        return found
+
+    for candidate in ("~/.local/bin/llm", "/opt/homebrew/bin/llm",
+                      "/usr/local/bin/llm"):
+        path = os.path.expanduser(candidate)
+        if os.path.exists(path):
+            return path
+
+    return "llm"
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +147,7 @@ def generate_llm_filename(content):
     settings = get_settings()
     timeout = settings.get("llm_timeout", 5)
     llm_model = settings.get("llm_model", None)
+    llm_path = resolve_llm_path()
 
     # Extract first chunk for context (avoid sending huge content)
     first_chunk = content[:500].strip()
@@ -129,7 +161,7 @@ def generate_llm_filename(content):
 
     try:
         # Build command: llm -s "system prompt" "content"
-        cmd = ["/opt/homebrew/bin/llm", "-s", system_prompt, first_chunk]
+        cmd = [llm_path, "-s", system_prompt, first_chunk]
         if llm_model:
             cmd.extend(["-m", llm_model])
 
@@ -237,17 +269,25 @@ class AutoSaveLLMListener(sublime_plugin.EventListener):
 
         # Save and retarget
         try:
+            # Write once so the file exists on disk immediately (crash safety).
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(content)
 
             self.saved_content[buffer_id] = current_hash
 
-            # Retarget buffer to saved file (updates tab name, marks as saved)
-            view.retarget(filepath)
+            # retarget() only changes the buffer's target path; it does NOT
+            # clear the dirty flag, and the open().write() above happens behind
+            # Sublime's back. So we must save *through* Sublime to mark the
+            # buffer clean -- otherwise closing the window prompts to save.
+            # View commands must run on the main thread (we're in an async
+            # callback), so hop over with set_timeout.
+            def finalize():
+                view.retarget(filepath)
+                view.run_command("save")  # clears is_dirty(), no dialog
+                view.window().status_message(f"AutoSaved: {filename}")
+                print(f"AutoSaveLLM: Saved {filename}")
 
-            # Brief status notification
-            view.window().status_message(f"AutoSaved: {filename}")
-            print(f"AutoSaveLLM: Saved {filename}")
+            sublime.set_timeout(finalize, 0)
 
         except Exception as e:
             print(f"AutoSaveLLM: Failed to save: {e}")
@@ -275,12 +315,12 @@ class AutoSaveLlmOpenFolderCommand(sublime_plugin.WindowCommand):
 
 
 class AutoSaveLlmListFilesCommand(sublime_plugin.WindowCommand):
-    """Show quick panel to open recent autosaved files from today."""
+    """Show quick panel to open recent autosaved files from this month."""
 
     def run(self):
         save_dir = get_save_dir()
         if not os.path.exists(save_dir):
-            sublime.status_message("No autosaved files for today")
+            sublime.status_message("No autosaved files for this month")
             return
 
         # List files sorted by modification time (newest first)
@@ -294,7 +334,7 @@ class AutoSaveLlmListFilesCommand(sublime_plugin.WindowCommand):
                 files.append(str(f))
 
         if not files:
-            sublime.status_message("No autosaved files for today")
+            sublime.status_message("No autosaved files for this month")
             return
 
         display_names = [os.path.basename(f) for f in files]
@@ -304,3 +344,73 @@ class AutoSaveLlmListFilesCommand(sublime_plugin.WindowCommand):
                 self.window.open_file(files[index])
 
         self.window.show_quick_panel(display_names, on_select)
+
+
+# ---------------------------------------------------------------------------
+# Startup: ensure configured folders are each open in their own window
+# ---------------------------------------------------------------------------
+
+def _find_empty_window():
+    """Return a window with no folders and only a blank, unsaved scratch view,
+    so we can reuse Sublime's default startup window instead of leaving it
+    stranded next to the ones we open."""
+    for window in sublime.windows():
+        if window.folders():
+            continue
+        views = window.views()
+        if not views:
+            return window
+        if (len(views) == 1 and views[0].size() == 0
+                and views[0].file_name() is None
+                and not views[0].is_dirty()):
+            return window
+    return None
+
+
+def plugin_loaded():
+    """
+    On startup, ensure each folder in the `startup_folders` setting is open in
+    its own window (shown as a sidebar tree).
+
+    Idempotent: any folder already open (e.g. restored by hot_exit) is skipped,
+    so this never spawns duplicates or fights session restore. Each entry may be
+    a bare path string or {"path": ..., "folder_exclude_patterns": [...]}.
+    """
+    settings = get_settings()
+    entries = settings.get("startup_folders", [])
+    if not entries:
+        return
+
+    def to_spec(entry):
+        spec = {"path": entry} if isinstance(entry, str) else dict(entry)
+        spec["path"] = os.path.expanduser(spec["path"])
+        return spec
+
+    specs = [to_spec(e) for e in entries]
+
+    def ensure_windows():
+        # Folders already open across all windows.
+        open_folders = set()
+        for window in sublime.windows():
+            for folder in window.folders():
+                open_folders.add(os.path.normpath(folder))
+
+        for spec in specs:
+            norm = os.path.normpath(spec["path"])
+            if norm in open_folders:
+                continue  # already open (e.g. hot_exit restored it)
+
+            os.makedirs(spec["path"], exist_ok=True)
+
+            # Reuse the blank startup window for the first folder, else open
+            # a fresh window.
+            window = _find_empty_window()
+            if window is None:
+                sublime.run_command("new_window")
+                window = sublime.active_window()
+            window.set_project_data({"folders": [spec]})
+            open_folders.add(norm)
+
+    # Defer so Sublime finishes restoring session windows before we check,
+    # otherwise we could race hot_exit and open duplicates.
+    sublime.set_timeout(ensure_windows, 1500)

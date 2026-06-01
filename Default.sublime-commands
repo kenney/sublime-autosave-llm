@@ -4,7 +4,7 @@
         "command": "auto_save_llm_open_folder"
     },
     {
-        "caption": "AutoSaveLLM: List Today's Autosaved Files",
+        "caption": "AutoSaveLLM: List This Month's Autosaved Files",
         "command": "auto_save_llm_list_files"
     }
 ]

@@ -15,23 +15,37 @@ AutoSaveLLM automatically saves your untitled buffers whenever you switch away f
 1. **Trigger**: When you switch away from an untitled buffer (click another app, another tab, etc.)
 2. **Detection**: Determines file type from Sublime's syntax setting or content patterns
 3. **Naming**: Calls `llm` CLI to generate a 3-5 word descriptive filename (falls back to timestamp if LLM fails)
-4. **Save**: Writes to `~/Documents/sublime-autosave/YYYY-MM-DD/`
-5. **Retarget**: Updates the tab to show the new filename (buffer becomes a "saved" file)
+4. **Save**: Writes to `~/Documents/sublime-autosave/YYYY/MM/`
+5. **Retarget + save**: Points the tab at the new file and saves through Sublime, so the buffer is genuinely clean and won't prompt "save changes?" when you close it
 
 ## Requirements
 
 - **Sublime Text 4** (uses Python 3.8)
-- **[llm CLI](https://llm.datasette.io/)** installed via Homebrew:
+- **[llm CLI](https://llm.datasette.io/)** — installed via Homebrew, pipx, or uv:
   ```bash
-  brew install llm
-  llm keys set openai  # or configure your preferred model
+  brew install llm          # or: uv tool install llm / pipx install llm
   ```
+  The plugin auto-detects `llm` on your `PATH` and in the common install
+  locations (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`); set
+  `llm_path` to override.
+- **A model for `llm`.** Either configure a cloud provider
+  (`llm keys set openai`, etc.) or — recommended for privacy, since buffer
+  content stays on your machine — run a local model with
+  [Ollama](https://ollama.com):
+  ```bash
+  brew install ollama && brew services start ollama
+  ollama pull llama3.2:1b
+  llm install llm-ollama
+  ```
+  then set `"llm_model": "llama3.2:1b"`.
 
 ## Installation
 
-The plugin is already installed at:
-```
-~/Library/Application Support/Sublime Text/Packages/AutoSaveLLM/
+Clone into your Sublime Text `Packages` directory (find it via
+**Sublime Text → Settings → Browse Packages…**). On macOS:
+```bash
+git clone https://github.com/kenney/sublime-autosave-llm.git \
+  "$HOME/Library/Application Support/Sublime Text/Packages/AutoSaveLLM"
 ```
 
 Restart Sublime Text to load the plugin.
@@ -47,10 +61,12 @@ Edit settings via **Preferences → Package Settings → AutoSaveLLM** or direct
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `autosave_dir` | `~/Documents/sublime-autosave` | Base directory for saved files |
-| `llm_timeout` | `5` | Seconds to wait for LLM response |
+| `autosave_dir` | `~/Documents/sublime-autosave` | Base directory for saved files (a `YYYY/MM` subfolder is added automatically) |
+| `llm_path` | _(auto-detect)_ | Explicit path to the `llm` CLI; leave unset to search `PATH` + common install dirs |
+| `llm_timeout` | `30` | Seconds to wait for LLM response (allows for local-model cold starts) |
 | `min_content_length` | `20` | Minimum chars to trigger autosave |
-| `llm_model` | `null` | Specific model for llm CLI (e.g., `gpt-4`, `claude-3-sonnet`) |
+| `llm_model` | `null` | Model passed to `llm` (e.g. `llama3.2:1b`, `gpt-4o`); `null` uses llm's configured default |
+| `startup_folders` | `[]` | Folders to open (each in its own window) on startup; entries are a path string or `{"path", "folder_exclude_patterns"}` |
 
 ## Commands
 
@@ -58,19 +74,20 @@ Available via **Command Palette** (Cmd+Shift+P):
 
 | Command | Description |
 |---------|-------------|
-| `AutoSaveLLM: Open Autosave Folder` | Opens today's folder in Finder |
-| `AutoSaveLLM: List Today's Autosaved Files` | Quick panel to browse/open recent saves |
+| `AutoSaveLLM: Open Autosave Folder` | Opens this month's folder in Finder |
+| `AutoSaveLLM: List This Month's Autosaved Files` | Quick panel to browse/open recent saves |
 
 ## File Structure
 
 ```
 ~/Documents/sublime-autosave/
-├── 2026-01-05/
-│   ├── gcp_instance_restart_handling_08d20a.md
-│   ├── python_api_client_a3f2b1.py
-│   └── musical_cats_sound_52ba76.txt
-├── 2026-01-04/
-│   └── ...
+├── 2026/
+│   ├── 01/
+│   │   ├── gcp_instance_restart_handling_08d20a.md
+│   │   ├── python_api_client_a3f2b1.py
+│   │   └── musical_cats_sound_52ba76.txt
+│   └── 02/
+│       └── ...
 ```
 
 Files are named: `{llm_description}_{content_hash}.{ext}`
